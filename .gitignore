@@ -1,3 +1,10 @@
 *__pycache__
 *.ckpt
 Wan-AI
+# TPU port: local data / outputs / caches (do not commit)
+train_output/
+train_data_synth/
+results/
+*.tensors.pth
+venv-xla/
+venv-recam/

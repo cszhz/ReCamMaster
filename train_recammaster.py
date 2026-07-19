@@ -1,6 +1,14 @@
 import copy
 import os
 import re
+import signal
+# TPU port: XLA compilation of the full training graph (fwd+bwd+grad-ckpt at seq 65520)
+# is long and CPU-heavy; a profiling-interval timer (SIGPROF) can fire and kill the
+# process with "Profiling timer expired". We don't profile, so ignore SIGPROF.
+try:
+    signal.signal(signal.SIGPROF, signal.SIG_IGN)
+except (ValueError, OSError, AttributeError):
+    pass
 import torch, os, imageio, argparse
 from torchvision.transforms import v2
 from einops import rearrange
@@ -299,6 +307,13 @@ class LightningModelForTrain(pl.LightningModule):
             state_dict = torch.load(resume_ckpt_path, map_location="cpu")
             self.pipe.dit.load_state_dict(state_dict, strict=True)
 
+        # TPU port: the cam_encoder/projector added above are created in float32 (nn.Linear,
+        # torch.eye default). Cast the whole DiT to bf16 explicitly so every param/activation
+        # is bf16 at the torch level — otherwise float32 projector output pollutes the hidden
+        # state and breaks attention (mixed dtype). We do NOT rely on Lightning bf16-true,
+        # which on XLA only sets XLA_USE_BF16 (rejected by the Pallas flash kernel).
+        self.pipe.dit = self.pipe.dit.to(torch.bfloat16)
+
         self.freeze_parameters()
         for name, module in self.pipe.denoising_model().named_modules():
             if any(keyword in name for keyword in ["cam_encoder", "projector", "self_attn"]):
@@ -343,16 +358,38 @@ class LightningModelForTrain(pl.LightningModule):
 
         # Loss
         self.pipe.device = self.device
+        sched = self.pipe.scheduler
+        # TPU port: feed the step-varying scalars (timestep / sigma / weight) through
+        # persistent device buffers updated in-place with copy_(). Building a fresh device
+        # scalar each step (e.g. scheduler.timesteps[randint].to(device)) makes torch_xla
+        # constant-fold it, forcing a full recompile EVERY step (~30s wasted/step). Reusing
+        # the buffers keeps them as stable graph inputs (data changes, graph doesn't) so only
+        # the usual ~2 warmup compiles happen. We also index sigma/weight directly by the
+        # sampled id, avoiding the torch.argmin re-derivation in add_noise/training_weight
+        # (also XLA-hostile). Numerically identical to the original scheduler calls.
+        if not hasattr(self, "_ts_buf"):
+            self._sched_sigmas_cpu = sched.sigmas.detach().cpu().clone()
+            self._sched_ts_cpu = sched.timesteps.detach().cpu().clone()
+            self._sched_w_cpu = sched.linear_timesteps_weights.detach().cpu().clone()
+            self._ts_buf = torch.zeros(1, dtype=self.pipe.torch_dtype, device=self.device)
+            self._sigma_buf = torch.zeros((), dtype=self.pipe.torch_dtype, device=self.device)
+            self._w_buf = torch.zeros((), dtype=self.pipe.torch_dtype, device=self.device)
+
+        idx = int(torch.randint(0, sched.num_train_timesteps, (1,)))
+        self._ts_buf.copy_(self._sched_ts_cpu[idx:idx + 1])
+        self._sigma_buf.copy_(self._sched_sigmas_cpu[idx])
+        self._w_buf.copy_(self._sched_w_cpu[idx])
+        timestep = self._ts_buf
+
         noise = torch.randn_like(latents)
-        timestep_id = torch.randint(0, self.pipe.scheduler.num_train_timesteps, (1,))
-        timestep = self.pipe.scheduler.timesteps[timestep_id].to(dtype=self.pipe.torch_dtype, device=self.pipe.device)
         extra_input = self.pipe.prepare_extra_input(latents)
-        origin_latents = copy.deepcopy(latents)
-        noisy_latents = self.pipe.scheduler.add_noise(latents, noise, timestep)
+        # add_noise inline (flow match: (1 - sigma) * x + sigma * noise), condition half clean
+        noisy_latents = (1 - self._sigma_buf) * latents + self._sigma_buf * noise
         tgt_latent_len = noisy_latents.shape[2] // 2
-        noisy_latents[:, :, tgt_latent_len:, ...] = origin_latents[:, :, tgt_latent_len:, ...]
-        training_target = self.pipe.scheduler.training_target(latents, noise, timestep)
-        
+        noisy_latents = torch.cat(
+            [noisy_latents[:, :, :tgt_latent_len], latents[:, :, tgt_latent_len:]], dim=2)
+        training_target = noise - latents  # flow-match target (timestep-independent)
+
         # Compute loss
         noise_pred = self.pipe.denoising_model()(
             noisy_latents, timestep=timestep, cam_emb=cam_emb, **prompt_emb, **extra_input, **image_emb,
@@ -360,7 +397,7 @@ class LightningModelForTrain(pl.LightningModule):
             use_gradient_checkpointing_offload=self.use_gradient_checkpointing_offload
         )
         loss = torch.nn.functional.mse_loss(noise_pred[:, :, :tgt_latent_len, ...].float(), training_target[:, :, :tgt_latent_len, ...].float())
-        loss = loss * self.pipe.scheduler.training_weight(timestep)
+        loss = loss * self._w_buf
 
         # Record log
         self.log("train_loss", loss, prog_bar=True)
@@ -383,6 +420,9 @@ class LightningModelForTrain(pl.LightningModule):
         trainable_param_names = list(filter(lambda named_param: named_param[1].requires_grad, self.pipe.denoising_model().named_parameters()))
         trainable_param_names = set([named_param[0] for named_param in trainable_param_names])
         state_dict = self.pipe.denoising_model().state_dict()
+        os.makedirs(checkpoint_dir, exist_ok=True)  # Lightning may not have created it yet on XLA
+        # move the sharded/xla tensors to CPU before saving
+        state_dict = {k: v.detach().cpu() for k, v in state_dict.items()}
         torch.save(state_dict, os.path.join(checkpoint_dir, f"step{current_step}.ckpt"))
 
 
@@ -515,9 +555,18 @@ def parse_args():
     parser.add_argument(
         "--training_strategy",
         type=str,
-        default="deepspeed_stage_1",
-        choices=["auto", "deepspeed_stage_1", "deepspeed_stage_2", "deepspeed_stage_3"],
-        help="Training strategy",
+        default="auto",
+        choices=["auto", "xla"],
+        help="Training strategy. TPU port: DeepSpeed is not supported on TPU/torch_xla. "
+             "Wan2.1-1.3B fits per chip so plain data parallelism ('auto' with "
+             "accelerator='tpu', or 'xla') is used instead of DeepSpeed ZeRO.",
+    )
+    parser.add_argument(
+        "--devices",
+        type=str,
+        default="auto",
+        help="Number of TPU devices (int) or 'auto' (all cores). Use 1 for a single-core "
+             "run without XLA multiprocessing.",
     )
     parser.add_argument(
         "--use_gradient_checkpointing",
@@ -552,6 +601,14 @@ def parse_args():
         type=str,
         default=None,
     )
+    parser.add_argument(
+        "--data_process_accelerator",
+        type=str,
+        default="cpu",
+        choices=["cpu", "tpu", "gpu"],
+        help="Accelerator for the one-time data_process (VAE/text encoding). Defaults to "
+             "cpu (this TPU VM has no GPU). Can also be run offline on a GPU box.",
+    )
     args = parser.parse_args()
     return args
 
@@ -581,8 +638,11 @@ def data_process(args):
         tile_size=(args.tile_size_height, args.tile_size_width),
         tile_stride=(args.tile_stride_height, args.tile_stride_width),
     )
+    # TPU port note: data_process is one-time VAE/text encoding of the dataset into
+    # cached .tensors.pth files. It does not need TPU; default to CPU here (this TPU VM
+    # has no GPU). You can also run this stage offline on a GPU box unchanged.
     trainer = pl.Trainer(
-        accelerator="gpu",
+        accelerator=args.data_process_accelerator,
         devices="auto",
         default_root_dir=args.output_path,
     )
@@ -590,6 +650,15 @@ def data_process(args):
     
     
 def train(args):
+    # TPU port note: gradient-checkpointing CPU offload uses
+    # torch.autograd.graph.save_on_cpu() (see WanModel.forward), which does not work
+    # under torch_xla/XLA lazy execution. Force it off on TPU.
+    if args.use_gradient_checkpointing_offload:
+        print("[TPU port] Disabling --use_gradient_checkpointing_offload "
+              "(save_on_cpu is not supported on torch_xla). Using plain gradient "
+              "checkpointing instead.")
+        args.use_gradient_checkpointing_offload = False
+
     dataset = TensorDataset(
         args.dataset_path,
         os.path.join(args.dataset_path, "metadata.csv"),
@@ -623,17 +692,28 @@ def train(args):
         logger = [swanlab_logger]
     else:
         logger = None
+    # TPU port note:
+    #   - accelerator="tpu" runs on the local TPU chips via torch_xla/PJRT.
+    #   - DeepSpeed ZeRO is GPU/NCCL-only and unsupported on TPU. Wan2.1-1.3B fits per
+    #     chip, so we use plain data parallelism (strategy="auto"/"xla"); no sharding.
+    #   - bf16 precision retained.
     trainer = pl.Trainer(
         max_epochs=args.max_epochs,
-        accelerator="gpu",
-        devices="auto",
-        precision="bf16",
+        accelerator="tpu",
+        devices=int(args.devices) if str(args.devices).isdigit() else args.devices,
+        # Model is cast to bf16 explicitly in LightningModelForTrain.__init__, so use
+        # "32-true" here: Lightning does no precision conversion and does NOT set
+        # XLA_USE_BF16 (which the Pallas flash-attention kernel rejects). Compute is bf16.
+        precision="32-true",
         strategy=args.training_strategy,
         default_root_dir=args.output_path,
         accumulate_grad_batches=args.accumulate_grad_batches,
         callbacks=[pl.pytorch.callbacks.ModelCheckpoint(save_top_k=-1)],
         logger=logger,
     )
+    # Safety: ensure XLA_USE_BF16 is not set (the Pallas flash-attention kernel rejects it);
+    # the model is already bf16 at the torch level.
+    os.environ.pop("XLA_USE_BF16", None)
     trainer.fit(model, dataloader)
 
 

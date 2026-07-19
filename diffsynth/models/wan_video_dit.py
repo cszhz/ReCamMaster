@@ -49,6 +49,31 @@ def flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads
         v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)
         x = sageattn(q, k, v)
         x = rearrange(x, "b n s d -> b s (n d)", n=num_heads)
+    elif q.device.type == "xla" and q.shape[1] == k.shape[1]:
+        # TPU/XLA self-attention: plain SDPA materializes the full (heads, S, S) score
+        # matrix (S=65520 -> ~206GB fp32 -> OOM). Use torch_xla's Pallas flash attention,
+        # which never materializes it. Only for self-attn (q_len == kv_len); cross-attn
+        # (small kv) falls through to SDPA below. sm_scale matches SDPA's 1/sqrt(head_dim).
+        from torch_xla.experimental.custom_kernel import flash_attention as _xla_flash
+        head_dim = q.shape[-1] // num_heads
+        q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
+        k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
+        v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)
+        b, _, S, _ = q.shape
+        # The Pallas flash BACKWARD kernel needs q_seq_len % 1024 == 0 (forward is fine
+        # at any length). Pad the sequence to a multiple of 1024 and use segment_ids so
+        # real tokens only attend real tokens (padded keys masked out); crop after.
+        BLK = 1024
+        pad = (BLK - S % BLK) % BLK
+        if pad:
+            q = F.pad(q, (0, 0, 0, pad)); k = F.pad(k, (0, 0, 0, pad)); v = F.pad(v, (0, 0, 0, pad))
+            seg = torch.zeros(b, S + pad, dtype=torch.int32, device=q.device); seg[:, :S] = 1
+            x = _xla_flash(q, k, v, causal=False, q_segment_ids=seg, kv_segment_ids=seg,
+                           sm_scale=head_dim ** -0.5)
+            x = x[:, :, :S, :]
+        else:
+            x = _xla_flash(q, k, v, causal=False, sm_scale=head_dim ** -0.5)
+        x = rearrange(x, "b n s d -> b s (n d)", n=num_heads)
     else:
         q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
         k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
@@ -63,8 +88,9 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor):
 
 
 def sinusoidal_embedding_1d(dim, position):
-    sinusoid = torch.outer(position.type(torch.float64), torch.pow(
-        10000, -torch.arange(dim//2, dtype=torch.float64, device=position.device).div(dim//2)))
+    # TPU/XLA note: original used float64; TPU has no native float64 -> use float32.
+    sinusoid = torch.outer(position.type(torch.float32), torch.pow(
+        10000, -torch.arange(dim//2, dtype=torch.float32, device=position.device).div(dim//2)))
     x = torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1)
     return x.to(position.dtype)
 
@@ -79,19 +105,35 @@ def precompute_freqs_cis_3d(dim: int, end: int = 1024, theta: float = 10000.0):
 
 def precompute_freqs_cis(dim: int, end: int = 1024, theta: float = 10000.0):
     # 1d rope precompute
-    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)
-                   [: (dim // 2)].double() / dim))
-    freqs = torch.outer(torch.arange(end, device=freqs.device), freqs)
-    freqs_cis = torch.polar(torch.ones_like(freqs), freqs)  # complex64
-    return freqs_cis
+    # TPU/XLA note: the original returned a complex64 tensor via torch.polar. Complex
+    # ops are poorly supported on torch_xla / TPU, so we return the real-valued rotation
+    # ANGLES (shape (end, dim//2), float32) instead; cos/sin are applied in rope_apply.
+    # Numerically equivalent to the complex form (see rope_apply).
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
+    freqs = torch.outer(torch.arange(end, dtype=torch.float32, device=freqs.device), freqs)
+    return freqs  # (end, dim//2) float32 angles
 
 
 def rope_apply(x, freqs, num_heads):
+    # TPU/XLA note: real-valued equivalent of the original complex implementation.
+    # The complex version paired adjacent dims (2i, 2i+1) and multiplied by e^{i*theta_i}.
+    # Interleaved real rotation (no complex, no float64):
+    #   out_{2i}   = x_{2i} * cos(theta_i) - x_{2i+1} * sin(theta_i)
+    #   out_{2i+1} = x_{2i} * sin(theta_i) + x_{2i+1} * cos(theta_i)
+    # `freqs` are the rotation angles, broadcasting as (s, 1, d//2).
+    b, s, _ = x.shape
     x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
-    x_out = torch.view_as_complex(x.to(torch.float64).reshape(
-        x.shape[0], x.shape[1], x.shape[2], -1, 2))
-    x_out = torch.view_as_real(x_out * freqs).flatten(2)
-    return x_out.to(x.dtype)
+    d = x.shape[-1]
+    orig_dtype = x.dtype
+    x = x.float().reshape(b, s, num_heads, d // 2, 2)
+    x0 = x[..., 0]
+    x1 = x[..., 1]
+    cos = torch.cos(freqs)  # (s, 1, d//2)
+    sin = torch.sin(freqs)
+    out0 = x0 * cos - x1 * sin
+    out1 = x0 * sin + x1 * cos
+    x_out = torch.stack([out0, out1], dim=-1).flatten(2)  # (b, s, n*d) = (b, s, dim)
+    return x_out.to(orig_dtype)
 
 
 class RMSNorm(nn.Module):
@@ -343,20 +385,35 @@ class WanModel(torch.nn.Module):
                 return module(*inputs)
             return custom_forward
 
+        # TPU/XLA note: torch.utils.checkpoint does `getattr(torch, 'xla')` (no such
+        # attr -> AttributeError) and rejects use_reentrant=False on XLA. Use
+        # torch_xla's checkpoint (reentrant) on XLA tensors; native torch elsewhere.
+        if x.device.type == "xla":
+            import torch_xla.utils.checkpoint as _xla_ckpt
+            def checkpoint_fn(fn, *inputs):
+                return _xla_ckpt.checkpoint(fn, *inputs, use_reentrant=True)
+            # XLA only supports reentrant checkpointing, which needs at least one
+            # checkpointed input to require grad. The first block's input x comes from
+            # the frozen patch_embedding (no grad); enable it so recompute tracks grads
+            # (the grad w.r.t. x is unused — patch_embedding stays frozen).
+            if self.training and use_gradient_checkpointing and not x.requires_grad:
+                x.requires_grad_(True)
+        else:
+            def checkpoint_fn(fn, *inputs):
+                return torch.utils.checkpoint.checkpoint(fn, *inputs, use_reentrant=False)
+
         for block in self.blocks:
             if self.training and use_gradient_checkpointing:
                 if use_gradient_checkpointing_offload:
                     with torch.autograd.graph.save_on_cpu():
-                        x = torch.utils.checkpoint.checkpoint(
+                        x = checkpoint_fn(
                             create_custom_forward(block),
                             x, context, cam_emb, t_mod, freqs,
-                            use_reentrant=False,
                         )
                 else:
-                    x = torch.utils.checkpoint.checkpoint(
+                    x = checkpoint_fn(
                         create_custom_forward(block),
                         x, context, cam_emb, t_mod, freqs,
-                        use_reentrant=False,
                     )
             else:
                 x = block(x, context, cam_emb, t_mod, freqs)

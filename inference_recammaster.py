@@ -11,6 +11,23 @@ from PIL import Image
 import numpy as np
 import json
 
+# TPU port: run on the local TPU (v7x) via torch_xla/PJRT. Source env-tpu.sh first
+# so the TPU env vars are set. Falls back to CUDA/CPU if torch_xla is unavailable.
+try:
+    import torch_xla
+    import torch_xla.core.xla_model as xm
+    _XLA = True
+except ModuleNotFoundError:
+    _XLA = False
+
+
+def get_device():
+    if _XLA:
+        return torch_xla.device()
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
 class Camera(object):
     def __init__(self, c2w):
         c2w_mat = np.array(c2w).reshape(4, 4)
@@ -191,6 +208,17 @@ def parse_args():
         type=float,
         default=5.0,
     )
+    parser.add_argument(
+        "--num_inference_steps",
+        type=int,
+        default=50,
+    )
+    parser.add_argument(
+        "--max_videos",
+        type=int,
+        default=None,
+        help="Limit number of videos processed (for smoke tests).",
+    )
     args = parser.parse_args()
     return args
 
@@ -204,7 +232,9 @@ if __name__ == '__main__':
         "models/Wan-AI/Wan2.1-T2V-1.3B/models_t5_umt5-xxl-enc-bf16.pth",
         "models/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth",
     ])
-    pipe = WanVideoReCamMasterPipeline.from_model_manager(model_manager, device="cuda")
+    device = get_device()
+    print(f"[TPU port] inference device: {device}")
+    pipe = WanVideoReCamMasterPipeline.from_model_manager(model_manager, device=device)
 
     # 2. Initialize additional modules introduced in ReCamMaster
     dim=pipe.dit.blocks[0].self_attn.q.weight.shape[0]
@@ -219,8 +249,9 @@ if __name__ == '__main__':
     # 3. Load ReCamMaster checkpoint
     state_dict = torch.load(args.ckpt_path, map_location="cpu")
     pipe.dit.load_state_dict(state_dict, strict=True)
-    pipe.to("cuda")
+    pipe.to(device)
     pipe.to(dtype=torch.bfloat16)
+    pipe.device = device
 
     output_dir = os.path.join(args.output_dir, f"cam_type{args.cam_type}")
     if not os.path.exists(output_dir):
@@ -251,7 +282,10 @@ if __name__ == '__main__':
             source_video=source_video,
             target_camera=target_camera,
             cfg_scale=args.cfg_scale,
-            num_inference_steps=50,
+            num_inference_steps=args.num_inference_steps,
             seed=0, tiled=True
         )
         save_video(video, os.path.join(output_dir, f"video{batch_idx}.mp4"), fps=30, quality=5)
+        print(f"[TPU port] saved video{batch_idx}.mp4")
+        if args.max_videos is not None and batch_idx + 1 >= args.max_videos:
+            break
